@@ -12,6 +12,7 @@ def inverse_kin_pos_multi_pinocchio(
     frame_ids: list[int],
     target_pos: np.ndarray,
     q0: np.ndarray | None = None,
+    active_v: np.ndarray | None = None,
     max_iter: int = 50,
     damping: float = 0.01,
     max_step: float = 0.1,
@@ -22,11 +23,13 @@ def inverse_kin_pos_multi_pinocchio(
 
     parameters:
         model, data: pinocchio model and data of the whole robot
-        frame_ids:   end-effector frame ids, one per target (e.g. 6 feet)
+        frame_ids:   end-effector frame ids, one per target
         target_pos:  (len(frame_ids) x 3) desired positions in the world frame
-        q0:          [Optional] start configuration, defaults to pin.neutral(model)
+        q0:          [Optional] start configuration, defaults to pin.neutral(model).
+                     For a free flyer this includes the base pose, which is kept as is
+                     when active_v excludes it.
         active_v:    [Optional] indices into the velocity vector (0..nv-1) that may move.
-                     Use this to exclude a floating base, e.g. np.arange(6, model.nv).
+                     Use np.arange(6, model.nv) to freeze a floating base.
                      Default: all joints.
     returns:
         q:       configuration (model.nq,)
@@ -37,6 +40,7 @@ def inverse_kin_pos_multi_pinocchio(
     assert target_pos.shape[0] == n_ee, "One target position per frame id"
 
     q = pin.neutral(model) if q0 is None else np.array(q0, dtype=float)
+    active_v = np.arange(model.nv) if active_v is None else np.asarray(active_v, dtype=int)
 
     success = False
     for _ in range(max_iter):
@@ -61,7 +65,7 @@ def inverse_kin_pos_multi_pinocchio(
                 model, data, fid, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED
             )[:3]
             for fid in frame_ids
-        ])
+        ])[:, active_v]
 
         # damped least squares: dq = J^T (J J^T + lambda^2 I)^-1 error
         dq_active = J.T @ np.linalg.solve(
@@ -73,12 +77,19 @@ def inverse_kin_pos_multi_pinocchio(
         if step_norm > max_step:
             dq_active *= max_step / step_norm
 
-        # expand to the full velocity vector and integrate
+        # scatter into the full velocity vector and integrate
         dq = np.zeros(model.nv)
-        dq = dq_active
+        dq[active_v] = dq_active
         q = pin.integrate(model, q, dq)
 
-    q = np.clip(q, model.lowerPositionLimit, model.upperPositionLimit)
+    # clip joint limits only. Skip the free flyer (7 q entries), whose "limits"
+    # are meaningless and would corrupt the quaternion.
+    q_start = 7 if model.joints[1].nq == 7 else 0
+    q[q_start:] = np.clip(
+        q[q_start:],
+        model.lowerPositionLimit[q_start:],
+        model.upperPositionLimit[q_start:],
+    )
 
     return q, success
 
